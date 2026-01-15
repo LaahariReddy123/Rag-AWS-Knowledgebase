@@ -1,0 +1,705 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'E-learning application with Amazon Bedrock Knowledge Base, Lambda, and API Gateway'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: elearning-app
+    Description: Name prefix for resources
+  
+  BedrockModelId:
+    Type: String
+    Default: anthropic.claude-3-haiku-20240307-v1:0
+    Description: Bedrock text generation model ID for knowledge base answers
+  
+  Region:
+    Type: String
+    Default: us-east-1
+    Description: AWS region for deployment
+
+  LambdaDeploymentBucket:
+    Type: String
+    Description: S3 bucket containing Lambda deployment packages
+
+Resources:
+  KnowledgeBaseBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-kb-data-${AWS::AccountId}'
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  KnowledgeBaseBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref KnowledgeBaseBucket
+      PolicyDocument:
+        Statement:
+          - Sid: BedrockKnowledgeBaseAccess
+            Effect: Allow
+            Principal:
+              Service: bedrock.amazonaws.com
+            Action:
+              - s3:GetObject
+              - s3:ListBucket
+            Resource:
+                - !Sub 'arn:aws:s3:::${KnowledgeBaseBucket}/*'
+                - !Sub 'arn:aws:s3:::${KnowledgeBaseBucket}'
+            Condition:
+              StringEquals:
+                'AWS:SourceAccount': !Ref AWS::AccountId
+
+  OpenSearchCollection:
+    Type: AWS::OpenSearchServerless::Collection
+    DependsOn:
+      - OpenSearchEncryptionPolicy
+      - OpenSearchNetworkPolicy
+      - OpenSearchAccessPolicy
+    Properties:
+      Name: !Sub '${ProjectName}-kb-collection'
+      Type: VECTORSEARCH
+      Description: Vector search collection for Bedrock Knowledge Base
+
+  OpenSearchEncryptionPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: !Sub '${ProjectName}-kb-encrypt'
+      Type: encryption
+      Policy: !Sub |
+        {
+          "Rules": [
+            {
+              "ResourceType": "collection",
+              "Resource": ["collection/${ProjectName}-kb-collection"]
+            }
+          ],
+          "AWSOwnedKey": true
+        }
+
+  OpenSearchNetworkPolicy:
+    Type: AWS::OpenSearchServerless::SecurityPolicy
+    Properties:
+      Name: !Sub '${ProjectName}-kb-network-policy'
+      Type: network
+      Policy: !Sub |
+        [
+          {
+            "Rules": [
+              {
+                "ResourceType": "collection",
+                "Resource": ["collection/${ProjectName}-kb-collection"]
+              },
+              {
+                "ResourceType": "dashboard",
+                "Resource": ["collection/${ProjectName}-kb-collection"]
+              }
+            ],
+            "AllowFromPublic": true
+          }
+        ]
+
+  OpenSearchAccessPolicy:
+    Type: AWS::OpenSearchServerless::AccessPolicy
+    Properties:
+      Name: !Sub '${ProjectName}-kb-access'
+      Type: data
+      Policy: !Sub |
+        [
+          {
+            "Rules": [
+              {
+                "ResourceType": "collection",
+                "Resource": ["collection/${ProjectName}-kb-collection"],
+                "Permission": [
+                  "aoss:CreateCollectionItems",
+                  "aoss:DeleteCollectionItems",
+                  "aoss:UpdateCollectionItems",
+                  "aoss:DescribeCollectionItems"
+                ]
+              },
+              {
+                "ResourceType": "index",
+                "Resource": ["index/${ProjectName}-kb-collection/*"],
+                "Permission": [
+                  "aoss:ReadDocument",
+                  "aoss:WriteDocument",
+                  "aoss:CreateIndex",
+                  "aoss:DeleteIndex",
+                  "aoss:UpdateIndex",
+                  "aoss:DescribeIndex"
+                ]
+              }
+            ],
+            "Principal": [
+              "arn:aws:iam::${AWS::AccountId}:role/${ProjectName}-kb-role",
+              "arn:aws:iam::${AWS::AccountId}:role/${ProjectName}-lambda-role",
+              "arn:aws:iam::${AWS::AccountId}:role/${ProjectName}-index-manager-role"
+            ]
+          }
+        ]
+
+  OpenSearchVectorIndex:
+    Type: Custom::OpenSearchVectorIndex
+    DependsOn:
+      - OpenSearchAccessPolicy
+      - OpenSearchNetworkPolicy
+      - OpenSearchEncryptionPolicy
+    Properties:
+      ServiceToken: !GetAtt OpenSearchIndexManagerFunction.Arn
+      CollectionId: !Ref OpenSearchCollection
+      IndexName: elearning-index
+      IndexSchema: |
+        {
+          "settings": {
+            "index": {
+              "knn": "true"
+            }
+          },
+          "mappings": {
+            "properties": {
+              "embedding": {
+                "type": "knn_vector",
+                "dimension": 1536,
+                "method": {
+                  "engine": "faiss",
+                  "space_type": "cosinesimil",
+                  "name": "hnsw"
+                }
+              },
+              "text": {
+                "type": "text"
+              },
+              "metadata": {
+                "type": "keyword"
+              }
+            }
+          }
+        }
+
+  BedrockKnowledgeBase:
+    Type: AWS::Bedrock::KnowledgeBase
+    DependsOn:
+      - OpenSearchVectorIndex
+    Properties:
+      Name: !Sub '${ProjectName}-knowledge-base'
+      Description: Knowledge base for e-learning content
+      RoleArn: !GetAtt BedrockKnowledgeBaseRole.Arn
+      KnowledgeBaseConfiguration:
+        Type: VECTOR
+        VectorKnowledgeBaseConfiguration:
+          EmbeddingModelArn: !Sub 'arn:aws:bedrock:${Region}::foundation-model/amazon.titan-embed-text-v1'
+      StorageConfiguration:
+        Type: OPENSEARCH_SERVERLESS
+        OpensearchServerlessConfiguration:
+          CollectionArn: !GetAtt OpenSearchCollection.Arn
+          VectorIndexName: elearning-index
+          FieldMapping:
+            VectorField: embedding
+            TextField: text
+            MetadataField: metadata
+
+  BedrockKnowledgeBaseDataSource:
+    Type: AWS::Bedrock::DataSource
+    DependsOn:
+      - BedrockKnowledgeBase
+      - KnowledgeBaseBucket
+    Properties:
+      KnowledgeBaseId: !Ref BedrockKnowledgeBase
+      Name: !Sub '${ProjectName}-kb-datasource'
+      DataSourceConfiguration:
+        Type: S3
+        S3Configuration:
+          BucketArn: !GetAtt KnowledgeBaseBucket.Arn
+
+  BedrockKnowledgeBaseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-kb-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                'AWS:SourceAccount': !Ref AWS::AccountId
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess
+      Policies:
+        - PolicyName: OpenSearchServerlessAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - aoss:APIAccessAll
+                Resource: !GetAtt OpenSearchCollection.Arn
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: !Sub 'arn:aws:bedrock:${Region}::foundation-model/amazon.titan-embed-text-v1'
+
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-lambda-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - arn:aws:iam::aws:policy/AWSMarketplaceRead-only
+      Policies:
+        - PolicyName: BedrockAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                  - bedrock:Retrieve
+                  - bedrock:RetrieveAndGenerate
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - bedrock:GetKnowledgeBase
+                  - bedrock:ListKnowledgeBases
+                  - bedrock:StartIngestionJob
+                  - bedrock:GetIngestionJob
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !GetAtt KnowledgeBaseBucket.Arn
+                  - !Sub 'arn:aws:s3:::${KnowledgeBaseBucket}/*'
+              - Effect: Allow
+                Action:
+                  - aoss:APIAccessAll
+                Resource: !GetAtt OpenSearchCollection.Arn
+              - Effect: Allow
+                Action:
+                  - aws-marketplace:ViewSubscriptions
+                  - aws-marketplace:Subscribe
+                Resource: '*'
+
+  IndexManagerFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-index-manager-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: OpenSearchIndexManagement
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - aoss:CreateIndex
+                  - aoss:DeleteIndex
+                  - aoss:GetIndex
+                  - aoss:UpdateIndex
+                  - aoss:ListIndexes
+                  - aoss:ListCollections
+                  - aoss:APIAccessAll
+                Resource: '*'
+
+  OpenSearchIndexManagerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-index-manager'
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt IndexManagerFunctionRole.Arn
+      Timeout: 300
+      Code:
+        ZipFile: |
+          import boto3
+          import json
+          import time
+          import urllib.request
+          import urllib.error
+          from botocore.exceptions import ClientError
+
+          client = boto3.client('opensearchserverless')
+          RETRYABLE_CODES = {'AccessDeniedException'}
+
+          def send_response(event, context, status, data=None, physical_id=None, reason=None):
+              response_body = {
+                  'Status': status,
+                  'Reason': reason or f'See CloudWatch Logs: {context.log_group_name}/{context.log_stream_name}',
+                  'PhysicalResourceId': physical_id or event.get('PhysicalResourceId') or 'OpenSearchIndexManager',
+                  'StackId': event['StackId'],
+                  'RequestId': event['RequestId'],
+                  'LogicalResourceId': event['LogicalResourceId'],
+                  'Data': data or {}
+              }
+              body = json.dumps(response_body).encode('utf-8')
+              req = urllib.request.Request(
+                  event['ResponseURL'],
+                  data=body,
+                  method='PUT',
+                  headers={'content-type': '', 'content-length': str(len(body))}
+              )
+              urllib.request.urlopen(req)
+
+          def index_exists(collection_id, index_name):
+              try:
+                  client.get_index(id=collection_id, indexName=index_name)
+                  return True
+              except client.exceptions.ResourceNotFoundException:
+                  return False
+              except ClientError as error:
+                  code = error.response['Error']['Code']
+                  if code in ('ResourceNotFoundException',):
+                      return False
+                  if code in RETRYABLE_CODES:
+                      return False
+                  raise
+
+          def wait_for_index(collection_id, index_name):
+              for _ in range(60):
+                  if index_exists(collection_id, index_name):
+                      return
+                  time.sleep(5)
+              raise TimeoutError('Timed out waiting for index availability.')
+
+          def ensure_index(collection_id, index_name, index_schema):
+              max_attempts = 12
+              for attempt in range(max_attempts):
+                  try:
+                      if index_exists(collection_id, index_name):
+                          return
+                      params = {'id': collection_id, 'indexName': index_name}
+                      if index_schema:
+                          params['indexSchema'] = index_schema
+                      client.create_index(**params)
+                      wait_for_index(collection_id, index_name)
+                      return
+                  except ClientError as error:
+                      code = error.response['Error']['Code']
+                      if code in RETRYABLE_CODES and attempt < max_attempts - 1:
+                          time.sleep(5)
+                          continue
+                      raise
+
+          def delete_index(collection_id, index_name):
+              try:
+                  client.delete_index(id=collection_id, indexName=index_name)
+              except client.exceptions.ResourceNotFoundException:
+                  return
+              except ClientError as error:
+                  code = error.response['Error']['Code']
+                  if code not in ('ResourceNotFoundException',) and code not in RETRYABLE_CODES:
+                      raise
+
+          def handler(event, context):
+              props = event['ResourceProperties']
+              collection_id = props['CollectionId']
+              index_name = props['IndexName']
+              index_schema_raw = props.get('IndexSchema')
+              index_schema = json.loads(index_schema_raw) if index_schema_raw else None
+              request_type = event['RequestType']
+              physical_id = event.get('PhysicalResourceId') or f'{collection_id}/{index_name}'
+              try:
+                  if request_type in ('Create', 'Update'):
+                      ensure_index(collection_id, index_name, index_schema)
+                      send_response(event, context, 'SUCCESS', physical_id=physical_id)
+                  elif request_type == 'Delete':
+                      delete_index(collection_id, index_name)
+                      send_response(event, context, 'SUCCESS', physical_id=physical_id)
+                  else:
+                      send_response(event, context, 'FAILED', physical_id=physical_id, reason=f'Unsupported request type {request_type}')
+              except Exception as exc:
+                  send_response(event, context, 'FAILED', physical_id=physical_id, reason=str(exc))
+
+  QueryHandlerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-query-handler'
+      Runtime: java17
+      Handler: com.elearning.QueryHandler::handleRequest
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        S3Bucket: !Ref LambdaDeploymentBucket
+        S3Key: query-handler-1.0.0.jar
+      Timeout: 30
+      MemorySize: 512
+      Environment:
+        Variables:
+          KNOWLEDGE_BASE_ID: !Ref BedrockKnowledgeBase
+          REGION: !Ref Region
+          MODEL_ID: !Ref BedrockModelId
+
+  ContentHandlerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-content-handler'
+      Runtime: java17
+      Handler: com.elearning.ContentHandler::handleRequest
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Code:
+        S3Bucket: !Ref LambdaDeploymentBucket
+        S3Key: content-handler-1.0.0.jar
+      Timeout: 60
+      MemorySize: 512
+      Environment:
+        Variables:
+          KNOWLEDGE_BASE_ID: !Ref BedrockKnowledgeBase
+          S3_BUCKET: !Ref KnowledgeBaseBucket
+          REGION: !Ref Region
+          DATA_SOURCE_ID: !GetAtt BedrockKnowledgeBaseDataSource.DataSourceId
+
+  ApiGatewayRestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${ProjectName}-api'
+      Description: E-learning application API
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+      Policy:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: '*'
+            Action: execute-api:Invoke
+            Resource: '*'
+
+  ApiGatewayDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - QueryMethod
+      - ContentGetMethod
+      - ContentPostMethod
+      - ContentPutMethod
+      - ContentDeleteMethod
+      - SyncMethod
+      - OptionsMethod
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      StageName: prod
+
+  QueryResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      ParentId: !GetAtt ApiGatewayRestApi.RootResourceId
+      PathPart: query
+
+  QueryMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      ResourceId: !Ref QueryResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${Region}:lambda:path/2015-03-31/functions/${QueryHandlerFunction.Arn}/invocations'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: true
+
+  ContentResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      ParentId: !GetAtt ApiGatewayRestApi.RootResourceId
+      PathPart: content
+
+  ContentGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      ResourceId: !Ref ContentResource
+      HttpMethod: GET
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${Region}:lambda:path/2015-03-31/functions/${ContentHandlerFunction.Arn}/invocations'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: true
+
+  ContentPostMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      ResourceId: !Ref ContentResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${Region}:lambda:path/2015-03-31/functions/${ContentHandlerFunction.Arn}/invocations'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: true
+
+  ContentIdResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      ParentId: !Ref ContentResource
+      PathPart: '{id}'
+
+  ContentPutMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      ResourceId: !Ref ContentIdResource
+      HttpMethod: PUT
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${Region}:lambda:path/2015-03-31/functions/${ContentHandlerFunction.Arn}/invocations'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: true
+
+  ContentDeleteMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      ResourceId: !Ref ContentIdResource
+      HttpMethod: DELETE
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${Region}:lambda:path/2015-03-31/functions/${ContentHandlerFunction.Arn}/invocations'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: true
+
+  SyncResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      ParentId: !GetAtt ApiGatewayRestApi.RootResourceId
+      PathPart: sync
+
+  SyncMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      ResourceId: !Ref SyncResource
+      HttpMethod: POST
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${Region}:lambda:path/2015-03-31/functions/${ContentHandlerFunction.Arn}/invocations'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: true
+
+  OptionsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      ParentId: !GetAtt ApiGatewayRestApi.RootResourceId
+      PathPart: '{proxy+}'
+
+  OptionsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGatewayRestApi
+      ResourceId: !Ref OptionsResource
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+              method.response.header.Access-Control-Allow-Methods: "'GET,POST,PUT,DELETE,OPTIONS'"
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key'"
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: true
+            method.response.header.Access-Control-Allow-Methods: true
+            method.response.header.Access-Control-Allow-Headers: true
+
+  QueryLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref QueryHandlerFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${Region}:${AWS::AccountId}:${ApiGatewayRestApi}/*/*'
+
+  ContentLambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ContentHandlerFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${Region}:${AWS::AccountId}:${ApiGatewayRestApi}/*/*'
+
+Outputs:
+  KnowledgeBaseId:
+    Description: Bedrock Knowledge Base ID
+    Value: !Ref BedrockKnowledgeBase
+    Export:
+      Name: !Sub '${ProjectName}-kb-id'
+
+  KnowledgeBaseBucketName:
+    Description: S3 bucket for knowledge base data
+    Value: !Ref KnowledgeBaseBucket
+    Export:
+      Name: !Sub '${ProjectName}-kb-bucket'
+
+  ApiGatewayUrl:
+    Description: API Gateway endpoint URL
+    Value: !Sub 'https://${ApiGatewayRestApi}.execute-api.${Region}.amazonaws.com/prod'
+    Export:
+      Name: !Sub '${ProjectName}-api-url'
+
+  QueryHandlerArn:
+    Description: Query handler Lambda function ARN
+    Value: !GetAtt QueryHandlerFunction.Arn
+
+  ContentHandlerArn:
+    Description: Content handler Lambda function ARN
+    Value: !GetAtt ContentHandlerFunction.Arn
+
+

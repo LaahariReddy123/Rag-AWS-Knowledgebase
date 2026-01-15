@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>E-Learning Platform - Bedrock Knowledge Base</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>E-Learning Platform</h1>
+            <p class="subtitle">Powered by Amazon Bedrock Knowledge Base</p>
+        </header>
+
+        <nav class="tabs">
+            <button class="tab-button active" data-tab="chat">Q&A Chat</button>
+            <button class="tab-button" data-tab="content">Content Management</button>
+        </nav>
+
+        <main>
+            <div id="chat-tab" class="tab-content active">
+                <div class="chat-container">
+                    <div class="chat-header">
+                        <h2>Ask Questions</h2>
+                        <p>Get answers from your course materials using AI</p>
+                    </div>
+                    <div id="chat-messages" class="chat-messages"></div>
+                    <div class="chat-input-container">
+                        <input 
+                            type="text" 
+                            id="chat-input" 
+                            placeholder="Type your question here..." 
+                            autocomplete="off"
+                        >
+                        <button id="send-button" class="send-button">Send</button>
+                    </div>
+                    <div id="chat-loading" class="loading-indicator" style="display: none;">
+                        <span>Thinking...</span>
+                    </div>
+                </div>
+            </div>
+
+            <div id="content-tab" class="tab-content">
+                <div class="content-container">
+                    <div class="content-header">
+                        <h2>Content Management</h2>
+                        <button id="upload-button" class="primary-button">Upload Content</button>
+                        <button id="sync-button" class="secondary-button">Sync Knowledge Base</button>
+                    </div>
+                    
+                    <div id="upload-modal" class="modal" style="display: none;">
+                        <div class="modal-content">
+                            <span class="close-modal">&times;</span>
+                            <h3>Upload Content</h3>
+                            <form id="upload-form">
+                                <div class="form-group">
+                                    <label for="file-name">File Name:</label>
+                                    <input type="text" id="file-name" required placeholder="e.g., course-material.pdf">
+                                </div>
+                                <div class="form-group">
+                                    <label for="file-content">File Content (Base64 or Text):</label>
+                                    <textarea id="file-content" rows="10" required placeholder="Paste base64 content or text here"></textarea>
+                                </div>
+                                <div class="form-actions">
+                                    <button type="submit" class="primary-button">Upload</button>
+                                    <button type="button" class="secondary-button close-modal">Cancel</button>
+                                </div>
+                            </form>
+                        </div>
+                    </div>
+
+                    <div id="content-list" class="content-list">
+                        <div class="loading-message">Loading content...</div>
+                    </div>
+                </div>
+            </div>
+        </main>
+
+        <div id="notification" class="notification" style="display: none;"></div>
+    </div>
+
+    <script src="api-client.js"></script>
+    <script src="chat.js"></script>
+    <script src="content-manager.js"></script>
+    <script src="app.js"></script>
+</body>
+</html>
+
